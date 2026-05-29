@@ -1,0 +1,5 @@
+interface:
+  display_name: "Troubleshooting"
+  short_description: "Layered fault isolation workflow"
+  brand_color: "#2563EB"
+  default_prompt: "Use $troubleshooting to isolate a context-dependent failure one layer at a time."

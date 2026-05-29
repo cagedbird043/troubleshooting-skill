@@ -1,12 +1,12 @@
 ---
 name: troubleshooting
 description: >-
-  Use for multi-layer fault isolation — when a feature works in one context
-  (terminal, TUI) but fails in another (Desktop, GUI, service), or when the
-  root cause could be at any level of a layered system. Provides a structured
-  convergence framework: verify each layer from bottom up, eliminating entire
-  classes of possibilities at each step. Not for single-layer bugs (syntax
-  errors, DNS not resolving, config typos).
+  Use for multi-layer fault isolation when behavior differs across contexts
+  such as terminal vs desktop, interactive shell vs service, local CLI vs
+  plugin, one OS vs another, or when clean logs do not prove the feature works.
+  Guides agents to converge by proving one layer at a time, preserving evidence,
+  and changing only the layer that remains unproven. Skip for obvious
+  single-layer mistakes such as syntax errors or known one-line typos.
 ---
 
 # Troubleshooting: Layer Convergence Framework
@@ -17,31 +17,36 @@ Most hard bugs are not hard because the root cause is obscure. They are hard
 because the system has many layers, and each layer can fail independently.
 
 The natural instinct is to enumerate possible causes and test them one by one.
-That's O(n) — and when you don't know the full list of possibilities, it's
+That's O(n) - and when you don't know the full list of possibilities, it's
 O(unknown), which is unbounded.
 
 This framework inverts the approach: **instead of looking for the bug, prove
-each layer is good. The layer you cannot prove is the bug.**
+each layer is good. The first layer you cannot prove becomes the next evidence
+boundary.**
 
 ## Trigger / When to Use
 
-Load this skill when ALL of these are true:
+Load this skill when any of these are true:
 
-1. The failure is **context-dependent**: works in shell but not Desktop, works
-   on linux but not macOS, works interactively but not from a service.
-2. The system has **3+ distinct layers** between input and output
-   (e.g. plugin → hook → CLI binary → shell → OS process).
-3. You are tempted to say "I don't know where to start."
+1. The failure is context-dependent: works in a shell but not a desktop app,
+   works interactively but not from a service, works in a CLI but not a plugin,
+   or works on one OS/runtime but not another.
+2. The system crosses multiple boundaries: host process, plugin, hook, CLI
+   binary, shell, API, config loader, OS service, network layer, or datastore.
+3. Logs are clean but behavior is still wrong.
+4. You are tempted to guess the root cause before proving where the signal
+   disappears.
 
 Do NOT load for single-layer issues: syntax error, missing file, wrong URL,
-simple config typo. Those are faster to fix directly.
+known config typo, or another already-localized mistake. Those are faster to
+fix directly.
 
 ## Core Methodology: Layer Convergence
 
 ### The Mindset
 
 > **Don't find the bug. Prove every layer is good.
-> The last layer you cannot prove IS the bug.**
+> The first layer you cannot prove is where you instrument next.**
 
 Each layer in a system has its own truth. A statement that is true at layer N
 does **not** imply it is true at layer N+1.
@@ -68,7 +73,8 @@ Layer 6: The integration call (CLI invocation, API call) is correct
 Layer 7: The result is correctly written back
 ```
 
-**Do not skip layers. Do not reorder.**
+Do not skip layers without writing down why. If a layer cannot be proven, do
+not immediately declare it the root cause; turn it into a smaller probe.
 
 ## Workflow
 
@@ -92,9 +98,10 @@ signal, then work from there.
 Before debugging any integration, prove the dependency is sound in isolation:
 
 ```bash
-# Use absolute paths wherever possible
-/usr/local/bin/tool --version
-/usr/local/bin/tool subcommand 'test input'
+# Prefer a resolved binary path over whatever the current shell happens to find.
+tool_path="$(command -v tool)"
+"$tool_path" --version
+"$tool_path" subcommand 'test input'
 ```
 
 Verify with at least three representative inputs:
@@ -112,9 +119,10 @@ interactive shell. Do not assume equivalence.
 
 Strategies:
 - Check `process.env.PATH` (Node), `System.getenv("PATH")` (Java), etc.
-- Add well-known fallback directories (`/usr/local/bin`, `/opt/homebrew/bin`,
-  `/home/linuxbrew/.linuxbrew/bin`)
-- Resolve the binary at init time using `accessSync(path, X_OK)` or equivalent
+- Add platform-appropriate fallback directories only as examples, not as the
+  skill's source of truth.
+- Resolve the binary at init time using an executable check such as
+  `accessSync(path, X_OK)`.
 - Store the resolved absolute path, do not re-resolve at runtime
 
 ### Step 3: Prove the bridge loads (Layer 3)
@@ -145,19 +153,35 @@ console.log(`[plugin] command type=${typeof args.command}`) // Is command a stri
 Each log line must answer exactly one yes/no question. Do NOT dump full
 objects — that's noise, not signal.
 
-### Step 5: Prove the call is correct (Layer 5 → 6)
+### Step 5: Prove hook data structures match expectations (Layer 5)
+
+Once the hook fires, prove that the data you plan to mutate is the data the
+downstream layer actually reads.
+
+Verify:
+- The expected field exists.
+- The field has the expected type.
+- The field contains the original input, not a normalized or already-mutated
+  representation.
+- You can identify the exact object that must be updated.
+
+Do not proceed to the integration call until this is proven. Otherwise a
+successful call can still appear to fail because the result is written to the
+wrong object.
+
+### Step 6: Prove the call is correct (Layer 6)
 
 This is the most common failure point. The key insight:
 
 **If you pass a string containing spaces, pipes, quotes, or globs to a shell,
 the shell will reinterpret it. You lose argv boundaries.**
 
-❌ Wrong (shell template string):
+Wrong (shell template string):
 ```typescript
 await $`tool subcommand ${userInput}`.quiet().nothrow()
 ```
 
-✅ Correct (argv array):
+Correct (argv array):
 ```typescript
 const result = spawnSync(toolBinary, ["subcommand", userInput], {
   encoding: "utf8",
@@ -167,7 +191,7 @@ const result = spawnSync(toolBinary, ["subcommand", userInput], {
 The difference: the first passes a string to a shell (which re-tokenizes it);
 the second passes a typed argv array to the OS (which preserves boundaries).
 
-### Step 6: Prove writeback is correct (Layer 7)
+### Step 7: Prove writeback is correct (Layer 7)
 
 If the call succeeded but the result was not written back to the right place,
 the integration still fails.
@@ -177,9 +201,31 @@ Verify:
 - The writeback targets the same data structure the downstream reads from
 - A failed rewrite leaves the original value unchanged (safe degradation)
 
-### Step 7: Remove probes, verify end-to-end
+### Step 8: Remove probes, verify end-to-end
 
 Delete all temporary instrumentation. Verify the fix with a clean run.
+
+## Evidence Template
+
+When reporting findings or deciding what to change, keep the proof compact:
+
+```text
+Layer:
+Question:
+Probe:
+Evidence:
+Verdict:
+Next step:
+```
+
+Use this format until the failing boundary is localized. After the fix, report:
+
+```text
+Changed:
+Why this layer:
+Verification:
+Residual risk:
+```
 
 ## Common Anti-Patterns
 
@@ -208,8 +254,6 @@ Delete all temporary instrumentation. Verify the fix with a clean run.
 
 ## Reference
 
-The full troubleshooting case study that inspired this framework:
-`~/Documents/Guides/agent/opencode-rtk-plugin-maintenance.md`
-
-This document walks through a real OpenCode Desktop + RTK plugin failure
-using this exact methodology, layer by layer.
+For a concrete example, read `references/opencode-rtk-case-study.md` only when
+you need a full worked case. The reference is bundled with this skill so the
+skill does not depend on user-specific absolute paths.
